@@ -1,14 +1,16 @@
 import SwiftUI
+import UIKit
 
 /// 本地已下载文件（Documents/YunXDownloads），可分享导出、删除。
 struct FilesView: View {
     struct LocalFile: Identifiable {
         var url: URL
         var size: Int64
-        var id: URL { url }
+        var id: String { url.path }
     }
 
     @State private var files: [LocalFile] = []
+    @State private var shareItem: LocalFile?
 
     var body: some View {
         NavigationStack {
@@ -30,9 +32,12 @@ struct FilesView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            ShareLink(item: item.url) {
+                            Button {
+                                shareItem = item
+                            } label: {
                                 Image(systemName: "square.and.arrow.up")
                             }
+                            .buttonStyle(.plain)
                         }
                         .swipeActions {
                             Button("删除", role: .destructive) {
@@ -45,7 +50,9 @@ struct FilesView: View {
             }
             .navigationTitle("文件")
             .onAppear { reload() }
-            .refreshable { reload() }
+            .sheet(item: $shareItem) { item in
+                ActivityView(items: [item.url])
+            }
         }
     }
 
@@ -61,4 +68,14 @@ struct FilesView: View {
             }
             .sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
     }
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    var items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

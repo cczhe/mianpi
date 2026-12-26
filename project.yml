@@ -12,7 +12,8 @@ targets:
     info:
       path: YunX/Info.plist
       properties:
-        CFBundleDisplayName: 云析
+        CFBundleDisplayName: 面皮解析
+        CFBundleName: 面皮解析
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

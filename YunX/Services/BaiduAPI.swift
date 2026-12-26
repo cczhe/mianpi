@@ -382,7 +382,8 @@ final class BaiduAPI {
     private func ensureTempDir() async -> String {
         let dirPath = "/\(Self.tempDirName)"
         let exists = (try? await listCloudPaths(dirPath: "/"))?.contains(dirPath) ?? false
-        if exists || await createDir(path: dirPath) { return dirPath }
+        if exists { return dirPath }
+        if await createDir(path: dirPath) { return dirPath }
         return "/"
     }
 

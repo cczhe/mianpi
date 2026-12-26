@@ -52,7 +52,7 @@ struct HomeView: View {
                     }
                 }
             }
-            .navigationTitle("云析")
+            .navigationTitle("面皮解析")
             .navigationDestination(isPresented: $showFiles) {
                 if let rootResult {
                     ShareFilesView(context: rootResult.context,
