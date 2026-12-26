@@ -13,16 +13,18 @@
 
 > ⚠️ 不建议使用百度网盘，可能导致账号被风控。使用即表示自行承担账号风险。
 
-## 当前状态（MVP-0 骨架）
+## 当前状态（MVP-1 百度解析）
 
 - [x] SwiftUI 工程骨架：链接输入/识别、文件列表、下载任务、账号页
 - [x] 风控强制勾选弹窗
 - [x] GitHub Actions 出未签名 IPA
-- [ ] MVP-1 百度解析（提取码校验、文件列表）
-- [ ] MVP-2 百度登录（WKWebView + Keychain）
-- [ ] MVP-3 取链与分片下载
+- [x] 百度登录：WKWebView 检测 BDUSS + pan 域 STOKEN，存 Keychain；手动粘贴 Cookie 备选
+- [x] 百度解析：share/verify、xpan/share 列表、文件夹下钻
+- [x] 取链下载：转存临时目录、locatedownload 签名取直链、删转存
+- [x] Range 分片下载（4MB 分片 4 路并发、进度/暂停/续传）到 App 文件目录
+- [ ] 其他网盘（123/蓝奏/夸克等）后续扩展
 
-百度接口层目前只有接口定义，未实现部分会明确报错，不返回假数据。
+百度链路未做 P2P/Seed，只走明文 HTTPS CDN。
 
 ## 构建
 
