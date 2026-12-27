@@ -1,15 +1,15 @@
 import Foundation
 
-/// Range 分片下载：4MB 分片、最高 16 路并发（自适应升降）、流式计数、断点续传。
+/// Range 分片下载：8MB 分片、最高 32 路并发（自适应升降）、流式计数、断点续传。
 /// 全部请求共用一个 URLSession：连接复用（keep-alive），服务器支持时自动 HTTP/2 多路复用；
-/// httpMaximumConnectionsPerHost=16，避免默认连接数上限把并发卡住。
+/// httpMaximumConnectionsPerHost=32，避免默认连接数上限把并发卡住。
 /// 下载前 1 字节 Range 探测选请求头档位；15 秒无字节看门狗换档重试；
 /// 服务器忽略 Range（200）时回退单流流式。进度含在途字节。
 /// 注意 iOS 后台限制：多路分片只能前台跑，长文件需保持 App 前台。
 enum ChunkDownloader {
-    static let chunkSize: Int64 = 4 * 1024 * 1024
-    static let maxConcurrency = 16
-    static let startConcurrency = 8
+    static let chunkSize: Int64 = 8 * 1024 * 1024
+    static let maxConcurrency = 32
+    static let startConcurrency = 16
     private static let uaP2sp = "netdisk;P2SP;3.0.20.242;netdisk;8.9.7.101;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia"
     private static let uaWeb = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
@@ -57,7 +57,7 @@ enum ChunkDownloader {
         override init() {
             super.init()
             let config = URLSessionConfiguration.default
-            config.httpMaximumConnectionsPerHost = 16
+            config.httpMaximumConnectionsPerHost = 32
             config.timeoutIntervalForRequest = 15
             config.timeoutIntervalForResource = 3600
             config.waitsForConnectivity = false
@@ -250,12 +250,12 @@ enum ChunkDownloader {
                 DiagLog.log(String(format: "速度 %.0f KB/s 并发 %d/%d 单连接 %.0f KB/s",
                                    speed / 1024, active, limit, perConn / 1024))
                 // 单连接仍有余量（>60KB/s）且加并发后总速没掉，继续加
-                if limit < maxConcurrency, perConn > 60 * 1024, speed >= lastTotalSpeed * 0.85 {
-                    let newLimit = min(maxConcurrency, limit + 4)
+                if limit < maxConcurrency, perConn > 30 * 1024, speed >= lastTotalSpeed * 0.85 {
+                    let newLimit = min(maxConcurrency, limit + 8)
                     await gate.setLimit(newLimit)
                     DiagLog.log("并发提升 \(limit) → \(newLimit)")
-                } else if limit > 4, perConn > 0, perConn < 20 * 1024, lastTotalSpeed > 0, speed < lastTotalSpeed * 0.7 {
-                    let newLimit = max(4, limit - 4)
+                } else if limit > 8, perConn > 0, perConn < 20 * 1024, lastTotalSpeed > 0, speed < lastTotalSpeed * 0.7 {
+                    let newLimit = max(8, limit - 8)
                     await gate.setLimit(newLimit)
                     DiagLog.log("并发下调 \(limit) → \(newLimit)（疑似限流）")
                 }
@@ -349,20 +349,24 @@ enum ChunkDownloader {
                 guard status == 206 else {
                     throw DownloadError.message("分片 HTTP \(status)")
                 }
-                var data = Data()
-                data.reserveCapacity(Int(expected))
+                // 流式落盘：32 路 × 8MB 若全攒内存会爆，边下边写各自偏移
+                let handle = try FileHandle(forWritingTo: store.partURL)
+                defer { try? handle.close() }
+                try handle.seek(toOffset: UInt64(start))
+                var got: Int64 = 0
                 var lastReport = Date()
                 for try await chunk in stream {
-                    data.append(chunk)
+                    try handle.write(contentsOf: chunk)
+                    got += Int64(chunk.count)
                     if Date().timeIntervalSince(lastReport) > 0.5 {
                         lastReport = Date()
-                        progress(await store.reportInFlight(chunk: idx, bytes: Int64(data.count)))
+                        progress(await store.reportInFlight(chunk: idx, bytes: got))
                     }
                 }
-                guard Int64(data.count) == expected else {
-                    throw DownloadError.message("分片长度不符 \(data.count)/\(expected)")
+                guard got == expected else {
+                    throw DownloadError.message("分片长度不符 \(got)/\(expected)")
                 }
-                progress(try await store.write(data, at: start, chunk: idx))
+                progress(await store.markDone(chunk: idx))
                 return
             } catch is CancellationError {
                 await store.clearInFlight(chunk: idx)
@@ -434,16 +438,17 @@ enum ChunkDownloader {
     }
 
     actor ChunkStore {
+        nonisolated let partURL: URL
         private let part: URL
         private let stateFile: URL
         private let size: Int64
         private let chunkSize: Int64
         private var done: Set<Int>
         private var inFlight: [Int: Int64] = [:]
-        private var handle: FileHandle?
 
         init(part: URL, stateFile: URL, size: Int64, chunkSize: Int64, done: Set<Int>) {
             self.part = part
+            self.partURL = part
             self.stateFile = stateFile
             self.size = size
             self.chunkSize = chunkSize
@@ -467,11 +472,7 @@ enum ChunkDownloader {
             inFlight[idx] = nil
         }
 
-        func write(_ data: Data, at offset: Int64, chunk idx: Int) throws -> Int64 {
-            if handle == nil { handle = try FileHandle(forWritingTo: part) }
-            guard let handle else { throw DownloadError.message("打开分片文件失败") }
-            try handle.seek(toOffset: UInt64(offset))
-            try handle.write(contentsOf: data)
+        func markDone(chunk idx: Int) -> Int64 {
             done.insert(idx)
             inFlight[idx] = nil
             let state = State(size: size, chunkSize: chunkSize, done: done.sorted())
