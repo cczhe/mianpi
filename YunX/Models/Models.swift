@@ -47,6 +47,7 @@ struct DownloadTaskItem: Identifiable, Equatable {
     var fileName: String
     var totalBytes: Int64
     var downloadedBytes: Int64
+    var speedBytesPerSecond: Double = 0
     var state: State
     var errorMessage: String?
     /// 本地落盘路径（Documents/YunXDownloads/…）
