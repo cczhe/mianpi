@@ -5,6 +5,8 @@ import Foundation
 /// httpMaximumConnectionsPerHost=32，避免默认连接数上限把并发卡住。
 /// 下载前 1 字节 Range 探测选请求头档位；15 秒无字节看门狗换档重试；
 /// 服务器忽略 Range（200）时回退单流流式。进度含在途字节。
+/// 直链签名会过期/被服务端作废（分片全档位 HTTP 403）：URLPool 单飞刷新，
+/// 403 立即重新取链换池，池龄超 10 分钟主动刷新，在途分片失败后用新池续下。
 /// 注意 iOS 后台限制：多路分片只能前台跑，长文件需保持 App 前台。
 enum ChunkDownloader {
     static let chunkSize: Int64 = 8 * 1024 * 1024
@@ -31,11 +33,60 @@ enum ChunkDownloader {
 
     enum DownloadError: Error, LocalizedError {
         case rangeIgnored
+        case http(Int)
         case message(String)
         var errorDescription: String? {
             switch self {
             case .rangeIgnored: return "服务器忽略 Range"
+            case .http(let code): return "HTTP \(code)"
             case .message(let text): return text
+            }
+        }
+    }
+
+    typealias Refresher = @Sendable () async throws -> [URL]
+    /// 直链池有效期：超龄主动刷新，避免长下载中途签名过期全片 403
+    static let poolTTL: TimeInterval = 600
+
+    /// 直链池：带代次与池龄。403/超龄时单飞重新取链——并发分片同时撞 403
+    /// 只触发一次转存取链，其余等新池；旧代次失败的分片直接用新池重试，
+    /// 不重复刷新。刷新失败保留旧池继续重试，不中断下载。
+    actor URLPool {
+        private var urls: [URL]
+        private var generation = 0
+        private var createdAt = Date()
+        private var refreshTask: Task<[URL], Error>?
+        private let refresher: Refresher?
+        init(urls: [URL], refresher: Refresher?) {
+            self.urls = urls
+            self.refresher = refresher
+        }
+        var canRefresh: Bool { refresher != nil }
+        func snapshot() -> (urls: [URL], generation: Int, age: TimeInterval) {
+            (urls, generation, Date().timeIntervalSince(createdAt))
+        }
+        /// failedGeneration 为失败时所用池的代次；已被别人刷新过则直接返回新池
+        func refresh(failedGeneration: Int, reason: String) async throws -> [URL] {
+            if generation != failedGeneration { return urls }
+            if let task = refreshTask { return try await task.value }
+            guard let refresher else { throw DownloadError.message("无重新取链通道") }
+            DiagLog.log("直链刷新（\(reason)）：重新取链…")
+            let task = Task { try await refresher() }
+            refreshTask = task
+            do {
+                let fresh = try await task.value
+                if generation == failedGeneration, !fresh.isEmpty {
+                    urls = fresh
+                    generation += 1
+                    createdAt = Date()
+                    DiagLog.log("直链刷新成功 第\(generation)代 host=\(fresh.compactMap { $0.host }.joined(separator: ","))")
+                }
+                refreshTask = nil
+                return urls
+            } catch {
+                refreshTask = nil
+                DiagLog.log("直链刷新失败：\(error.localizedDescription)，保留旧池重试")
+                throw error
             }
         }
     }
@@ -173,10 +224,11 @@ enum ChunkDownloader {
                 DiagLog.log("探测档位\(idx)[\(tier.name)] 失败：\(error.localizedDescription)")
             }
         }
-        throw DownloadError.message("直链探测失败（最后 HTTP \(lastStatus)），请看诊断日志")
+        throw DownloadError.http(lastStatus)
     }
 
     static func download(urls: [URL], dest: URL, size: Int64, cookie: String,
+                         refresher: Refresher? = nil,
                          progress: @escaping @Sendable (Int64) -> Void) async throws {
         guard !urls.isEmpty else { throw DownloadError.message("直链池为空") }
         DiagLog.log("直链池\(urls.count)条 host=\(urls.compactMap { $0.host }.joined(separator: ","))")
@@ -193,17 +245,37 @@ enum ChunkDownloader {
         let hub = SessionHub()
         defer { hub.invalidate() }
 
+        let pool = URLPool(urls: urls, refresher: refresher)
         let tierIndex: Int
-        do {
-            tierIndex = try await probe(hub: hub, url: urls[0], cookie: cookie)
-        } catch DownloadError.rangeIgnored {
-            DiagLog.log("服务器忽略 Range，回退单流")
-            try await downloadSingle(hub: hub, url: urls[0], dest: dest, part: part, stateFile: stateFile,
-                                     cookie: cookie, size: size, progress: progress)
-            return
+        var probeResult: Int?
+        var probeError: Error?
+        for probeAttempt in 0..<4 {
+            let snap = await pool.snapshot()
+            do {
+                probeResult = try await probe(hub: hub, url: snap.urls[0], cookie: cookie)
+                probeError = nil
+                break
+            } catch DownloadError.rangeIgnored {
+                DiagLog.log("服务器忽略 Range，回退单流")
+                try await downloadSingle(hub: hub, pool: pool, dest: dest, part: part, stateFile: stateFile,
+                                         cookie: cookie, size: size, progress: progress)
+                return
+            } catch DownloadError.http(403) {
+                probeError = DownloadError.http(403)
+                guard probeAttempt < 3, await pool.canRefresh else { break }
+                DiagLog.log("探测 403，直链已失效，重新取链后重试")
+                _ = try? await pool.refresh(failedGeneration: snap.generation, reason: "探测403")
+            } catch {
+                probeError = error
+                break
+            }
         }
+        guard let probedTier = probeResult else {
+            throw probeError ?? DownloadError.message("直链探测失败，请看诊断日志")
+        }
+        tierIndex = probedTier
         guard size > 0 else {
-            try await downloadSingle(hub: hub, url: urls[0], dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, pool: pool, dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: 0, progress: progress)
             return
         }
@@ -281,7 +353,7 @@ enum ChunkDownloader {
                             try await Task.sleep(nanoseconds: 200_000_000)
                         }
                         do {
-                            try await fetchChunk(idx, hub: hub, urls: urls, size: size, cookie: cookie,
+                            try await fetchChunk(idx, hub: hub, pool: pool, size: size, cookie: cookie,
                                                  startTier: tierIndex, store: store, progress: progress)
                         } catch {
                             await gate.release()
@@ -300,7 +372,7 @@ enum ChunkDownloader {
                                 try await Task.sleep(nanoseconds: 200_000_000)
                             }
                             do {
-                                try await fetchChunk(idx, hub: hub, urls: urls, size: size, cookie: cookie,
+                                try await fetchChunk(idx, hub: hub, pool: pool, size: size, cookie: cookie,
                                                      startTier: tierIndex, store: store, progress: progress)
                             } catch {
                                 await gate.release()
@@ -313,7 +385,7 @@ enum ChunkDownloader {
             }
         } catch DownloadError.rangeIgnored {
             monitor.cancel()
-            try await downloadSingle(hub: hub, url: urls[0], dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, pool: pool, dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: size, progress: progress)
             return
         }
@@ -330,7 +402,7 @@ enum ChunkDownloader {
         progress(size)
     }
 
-    private static func fetchChunk(_ idx: Int, hub: SessionHub, urls: [URL], size: Int64, cookie: String,
+    private static func fetchChunk(_ idx: Int, hub: SessionHub, pool: URLPool, size: Int64, cookie: String,
                                    startTier: Int, store: ChunkStore,
                                    progress: @escaping @Sendable (Int64) -> Void) async throws {
         let start = Int64(idx) * chunkSize
@@ -339,13 +411,21 @@ enum ChunkDownloader {
         let allTiers = tiers(cookie: cookie)
         var lastError: Error?
         var got: Int64 = 0 // 分片内已下字节，断连后从 start+got 续下，不整片重来
+        var refreshes = 0 // 本分片触发的重新取链次数上限，防刷新风暴
         let order = [startTier] + (0..<allTiers.count).filter { $0 != startTier }
-        for attempt in 0..<12 {
+        for attempt in 0..<24 {
             try Task.checkCancellation()
             if got >= expected { break }
             let tier = allTiers[order[attempt % order.count]]
+            var snap = await pool.snapshot()
+            // 池龄超 TTL 主动刷新（单飞，其余分片等新池）
+            if snap.age > poolTTL, await pool.canRefresh, refreshes < 8 {
+                refreshes += 1
+                _ = try? await pool.refresh(failedGeneration: snap.generation, reason: "池龄超\(Int(poolTTL))秒")
+                snap = await pool.snapshot()
+            }
             // 分片按序号轮询 host，失败换下一条直链（换 host）
-            let url = urls[(idx + attempt) % urls.count]
+            let url = snap.urls[(idx + attempt) % snap.urls.count]
             let host = url.host ?? "?"
             do {
                 let request = makeRequest(url: url, tier: tier, cookie: cookie,
@@ -354,7 +434,7 @@ enum ChunkDownloader {
                 let status = http.statusCode
                 if status == 200 { throw DownloadError.rangeIgnored }
                 guard status == 206 else {
-                    throw DownloadError.message("分片 HTTP \(status)")
+                    throw DownloadError.http(status)
                 }
                 // 校验 Content-Range 起始与请求一致，不一致才整片重来
                 if let cr = http.value(forHTTPHeaderField: "Content-Range"),
@@ -390,11 +470,22 @@ enum ChunkDownloader {
             } catch DownloadError.rangeIgnored {
                 await store.clearInFlight(chunk: idx)
                 throw DownloadError.rangeIgnored
+            } catch DownloadError.http(403) {
+                // 直链签名失效：单飞重新取链换池，已下字节保留，用新池续下
+                lastError = DownloadError.http(403)
+                DiagLog.log("分片\(idx) 第\(attempt + 1)次失败[\(tier.name)] host=\(host) 已下\(got)/\(expected)：HTTP 403 直链失效")
+                progress(await store.reportInFlight(chunk: idx, bytes: got))
+                if await pool.canRefresh, refreshes < 8 {
+                    refreshes += 1
+                    _ = try? await pool.refresh(failedGeneration: snap.generation, reason: "分片\(idx) 403")
+                } else if attempt < 23 {
+                    try await Task.sleep(nanoseconds: UInt64(min(1 << min(attempt, 3), 8)) * 500_000_000)
+                }
             } catch {
                 lastError = error
                 DiagLog.log("分片\(idx) 第\(attempt + 1)次失败[\(tier.name)] host=\(host) 已下\(got)/\(expected)：\(error.localizedDescription)")
                 progress(await store.reportInFlight(chunk: idx, bytes: got))
-                if attempt < 11 {
+                if attempt < 23 {
                     try await Task.sleep(nanoseconds: UInt64(min(1 << min(attempt, 3), 8)) * 500_000_000)
                 }
             }
@@ -406,19 +497,23 @@ enum ChunkDownloader {
         throw DownloadError.message("分片 \(idx) 下载失败（已下 \(got)/\(expected)）：\(lastError?.localizedDescription ?? "未知错误")")
     }
 
-    private static func downloadSingle(hub: SessionHub, url: URL, dest: URL, part: URL, stateFile: URL,
+    private static func downloadSingle(hub: SessionHub, pool: URLPool, dest: URL, part: URL, stateFile: URL,
                                        cookie: String, size: Int64,
                                        progress: @escaping @Sendable (Int64) -> Void) async throws {
         let fm = FileManager.default
         var lastError: Error?
-        for (idx, tier) in tiers(cookie: cookie).enumerated() {
+        for round in 0..<4 {
+          let snap = await pool.snapshot()
+          let url = snap.urls[0]
+          var saw403 = false
+          for (idx, tier) in tiers(cookie: cookie).enumerated() {
             do {
                 let request = makeRequest(url: url, tier: tier, cookie: cookie, range: nil)
                 let (stream, http) = try await hub.stream(request: request)
                 let status = http.statusCode
                 DiagLog.log("单流档位\(idx)[\(tier.name)] HTTP \(status)")
                 guard status == 200 || status == 206 else {
-                    throw DownloadError.message("单流 HTTP \(status)")
+                    throw DownloadError.http(status)
                 }
                 fm.createFile(atPath: part.path, contents: nil)
                 let handle = try FileHandle(forWritingTo: part)
@@ -449,10 +544,21 @@ enum ChunkDownloader {
                 return
             } catch is CancellationError {
                 throw CancellationError()
+            } catch DownloadError.http(403) {
+                lastError = DownloadError.http(403)
+                saw403 = true
+                DiagLog.log("单流档位\(idx)失败：HTTP 403 直链失效")
             } catch {
                 lastError = error
                 DiagLog.log("单流档位\(idx)失败：\(error.localizedDescription)")
             }
+          }
+          // 全档位 403 = 直链失效，重新取链再来一轮
+          if saw403, round < 3, await pool.canRefresh {
+              _ = try? await pool.refresh(failedGeneration: snap.generation, reason: "单流403")
+              continue
+          }
+          break
         }
         throw DownloadError.message("单流下载失败：\(lastError?.localizedDescription ?? "未知错误")")
     }
