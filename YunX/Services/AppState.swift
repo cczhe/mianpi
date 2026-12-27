@@ -100,13 +100,13 @@ final class AppState: ObservableObject {
             do {
                 // 每次开始/续传都重新取直链（直链有签名有效期）
                 DiagLog.log("取链：\(item.fileName)")
-                let url = try await api.resolveDownloadURL(context: item.context, file: item.file)
-                DiagLog.log("取链成功 host=\(url.host ?? "?")")
+                let urls = try await api.resolveDownloadURLs(context: item.context, file: item.file)
+                DiagLog.log("取链成功 直链池\(urls.count)条 host=\(urls.compactMap { $0.host }.joined(separator: ","))")
                 await MainActor.run {
                     self?.update(taskId) { $0.state = .downloading }
                 }
                 try await ChunkDownloader.download(
-                    url: url,
+                    urls: urls,
                     dest: URL(fileURLWithPath: item.localPath),
                     size: item.totalBytes,
                     cookie: cookie
