@@ -14,8 +14,8 @@ targets:
       properties:
         CFBundleDisplayName: 面皮解析
         CFBundleName: 面皮解析
-        CFBundleShortVersionString: "0.2.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "0.2.1"
+        CFBundleVersion: "3"
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
