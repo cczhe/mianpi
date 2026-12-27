@@ -1,6 +1,6 @@
 import Foundation
 
-/// Range 分片下载：8MB 分片、最高 32 路并发（自适应升降）、流式计数、断点续传。
+/// Range 分片下载：8MB 分片、最高 32 路并发（起始 8、自适应升降）、多 host 直链池轮换、分片内断点续下、流式计数、断点续传。
 /// 全部请求共用一个 URLSession：连接复用（keep-alive），服务器支持时自动 HTTP/2 多路复用；
 /// httpMaximumConnectionsPerHost=32，避免默认连接数上限把并发卡住。
 /// 下载前 1 字节 Range 探测选请求头档位；15 秒无字节看门狗换档重试；
@@ -9,7 +9,7 @@ import Foundation
 enum ChunkDownloader {
     static let chunkSize: Int64 = 8 * 1024 * 1024
     static let maxConcurrency = 32
-    static let startConcurrency = 16
+    static let startConcurrency = 8
     private static let uaP2sp = "netdisk;P2SP;3.0.20.242;netdisk;8.9.7.101;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia"
     private static let uaWeb = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
@@ -176,8 +176,10 @@ enum ChunkDownloader {
         throw DownloadError.message("直链探测失败（最后 HTTP \(lastStatus)），请看诊断日志")
     }
 
-    static func download(url: URL, dest: URL, size: Int64, cookie: String,
+    static func download(urls: [URL], dest: URL, size: Int64, cookie: String,
                          progress: @escaping @Sendable (Int64) -> Void) async throws {
+        guard !urls.isEmpty else { throw DownloadError.message("直链池为空") }
+        DiagLog.log("直链池\(urls.count)条 host=\(urls.compactMap { $0.host }.joined(separator: ","))")
         let fm = FileManager.default
         try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
         if size > 0,
@@ -193,15 +195,15 @@ enum ChunkDownloader {
 
         let tierIndex: Int
         do {
-            tierIndex = try await probe(hub: hub, url: url, cookie: cookie)
+            tierIndex = try await probe(hub: hub, url: urls[0], cookie: cookie)
         } catch DownloadError.rangeIgnored {
             DiagLog.log("服务器忽略 Range，回退单流")
-            try await downloadSingle(hub: hub, url: url, dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, url: urls[0], dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: size, progress: progress)
             return
         }
         guard size > 0 else {
-            try await downloadSingle(hub: hub, url: url, dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, url: urls[0], dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: 0, progress: progress)
             return
         }
@@ -250,12 +252,12 @@ enum ChunkDownloader {
                 DiagLog.log(String(format: "速度 %.0f KB/s 并发 %d/%d 单连接 %.0f KB/s",
                                    speed / 1024, active, limit, perConn / 1024))
                 // 单连接仍有余量（>60KB/s）且加并发后总速没掉，继续加
-                if limit < maxConcurrency, perConn > 30 * 1024, speed >= lastTotalSpeed * 0.85 {
-                    let newLimit = min(maxConcurrency, limit + 8)
+                if limit < maxConcurrency, perConn > 60 * 1024, speed >= lastTotalSpeed * 0.95 {
+                    let newLimit = min(maxConcurrency, limit + 4)
                     await gate.setLimit(newLimit)
                     DiagLog.log("并发提升 \(limit) → \(newLimit)")
-                } else if limit > 8, perConn > 0, perConn < 20 * 1024, lastTotalSpeed > 0, speed < lastTotalSpeed * 0.7 {
-                    let newLimit = max(8, limit - 8)
+                } else if limit > 4, perConn > 0, perConn < 20 * 1024 {
+                    let newLimit = max(4, limit / 2)
                     await gate.setLimit(newLimit)
                     DiagLog.log("并发下调 \(limit) → \(newLimit)（疑似限流）")
                 }
@@ -279,7 +281,7 @@ enum ChunkDownloader {
                             try await Task.sleep(nanoseconds: 200_000_000)
                         }
                         do {
-                            try await fetchChunk(idx, hub: hub, url: url, size: size, cookie: cookie,
+                            try await fetchChunk(idx, hub: hub, urls: urls, size: size, cookie: cookie,
                                                  startTier: tierIndex, store: store, progress: progress)
                         } catch {
                             await gate.release()
@@ -298,7 +300,7 @@ enum ChunkDownloader {
                                 try await Task.sleep(nanoseconds: 200_000_000)
                             }
                             do {
-                                try await fetchChunk(idx, hub: hub, url: url, size: size, cookie: cookie,
+                                try await fetchChunk(idx, hub: hub, urls: urls, size: size, cookie: cookie,
                                                      startTier: tierIndex, store: store, progress: progress)
                             } catch {
                                 await gate.release()
@@ -311,7 +313,7 @@ enum ChunkDownloader {
             }
         } catch DownloadError.rangeIgnored {
             monitor.cancel()
-            try await downloadSingle(hub: hub, url: url, dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, url: urls[0], dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: size, progress: progress)
             return
         }
@@ -328,7 +330,7 @@ enum ChunkDownloader {
         progress(size)
     }
 
-    private static func fetchChunk(_ idx: Int, hub: SessionHub, url: URL, size: Int64, cookie: String,
+    private static func fetchChunk(_ idx: Int, hub: SessionHub, urls: [URL], size: Int64, cookie: String,
                                    startTier: Int, store: ChunkStore,
                                    progress: @escaping @Sendable (Int64) -> Void) async throws {
         let start = Int64(idx) * chunkSize
@@ -336,54 +338,72 @@ enum ChunkDownloader {
         let expected = end - start + 1
         let allTiers = tiers(cookie: cookie)
         var lastError: Error?
+        var got: Int64 = 0 // 分片内已下字节，断连后从 start+got 续下，不整片重来
         let order = [startTier] + (0..<allTiers.count).filter { $0 != startTier }
-        for attempt in 0..<6 {
+        for attempt in 0..<12 {
             try Task.checkCancellation()
+            if got >= expected { break }
             let tier = allTiers[order[attempt % order.count]]
+            // 分片按序号轮询 host，失败换下一条直链（换 host）
+            let url = urls[(idx + attempt) % urls.count]
+            let host = url.host ?? "?"
             do {
                 let request = makeRequest(url: url, tier: tier, cookie: cookie,
-                                          range: "bytes=\(start)-\(end)")
+                                          range: "bytes=\(start + got)-\(end)")
                 let (stream, http) = try await hub.stream(request: request)
                 let status = http.statusCode
                 if status == 200 { throw DownloadError.rangeIgnored }
                 guard status == 206 else {
                     throw DownloadError.message("分片 HTTP \(status)")
                 }
-                // 流式落盘：32 路 × 8MB 若全攒内存会爆，边下边写各自偏移
+                // 校验 Content-Range 起始与请求一致，不一致才整片重来
+                if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                   let rangePart = cr.split(separator: " ").last,
+                   let startPart = rangePart.split(separator: "-").first,
+                   let crStart = Int64(startPart), crStart != start + got {
+                    DiagLog.log("分片\(idx) Content-Range起始\(crStart)≠请求\(start + got)，整片重来")
+                    got = 0
+                    continue
+                }
                 let handle = try FileHandle(forWritingTo: store.partURL)
                 defer { try? handle.close() }
-                try handle.seek(toOffset: UInt64(start))
-                var got: Int64 = 0
+                try handle.seek(toOffset: UInt64(start + got))
                 var lastReport = Date()
                 for try await chunk in stream {
-                    try handle.write(contentsOf: chunk)
-                    got += Int64(chunk.count)
+                    let remaining = expected - got
+                    let piece = chunk.count > remaining ? chunk.prefix(Int(remaining)) : chunk
+                    try handle.write(contentsOf: piece)
+                    got += Int64(piece.count)
                     if Date().timeIntervalSince(lastReport) > 0.5 {
                         lastReport = Date()
                         progress(await store.reportInFlight(chunk: idx, bytes: got))
                     }
+                    if got >= expected { break }
                 }
-                guard got == expected else {
-                    throw DownloadError.message("分片长度不符 \(got)/\(expected)")
+                if got >= expected {
+                    progress(await store.markDone(chunk: idx))
+                    return
                 }
-                progress(await store.markDone(chunk: idx))
-                return
+                throw DownloadError.message("分片提前结束 \(got)/\(expected)")
             } catch is CancellationError {
-                await store.clearInFlight(chunk: idx)
                 throw CancellationError()
             } catch DownloadError.rangeIgnored {
                 await store.clearInFlight(chunk: idx)
                 throw DownloadError.rangeIgnored
             } catch {
-                await store.clearInFlight(chunk: idx)
                 lastError = error
-                DiagLog.log("分片\(idx) 第\(attempt + 1)次失败[\(tier.name)]：\(error.localizedDescription)")
-                if attempt < 5 {
-                    try await Task.sleep(nanoseconds: UInt64(min(1 << attempt, 8)) * 1_000_000_000)
+                DiagLog.log("分片\(idx) 第\(attempt + 1)次失败[\(tier.name)] host=\(host) 已下\(got)/\(expected)：\(error.localizedDescription)")
+                progress(await store.reportInFlight(chunk: idx, bytes: got))
+                if attempt < 11 {
+                    try await Task.sleep(nanoseconds: UInt64(min(1 << min(attempt, 3), 8)) * 500_000_000)
                 }
             }
         }
-        throw DownloadError.message("分片 \(idx) 下载失败：\(lastError?.localizedDescription ?? "未知错误")")
+        if got >= expected {
+            progress(await store.markDone(chunk: idx))
+            return
+        }
+        throw DownloadError.message("分片 \(idx) 下载失败（已下 \(got)/\(expected)）：\(lastError?.localizedDescription ?? "未知错误")")
     }
 
     private static func downloadSingle(hub: SessionHub, url: URL, dest: URL, part: URL, stateFile: URL,
