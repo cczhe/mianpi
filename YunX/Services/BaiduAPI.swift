@@ -111,7 +111,8 @@ final class BaiduAPI {
         if errno != 0 {
             let msg = Self.stringValue(json["err_msg"]) ?? Self.stringValue(json["show_msg"])
                 ?? Self.stringValue(json["errmsg"]) ?? fallback
-            let hint = errno == -6 ? "（登录态失效，请重新登录）" : ""
+            let hint = errno == -6 ? "（登录态失效，请重新登录）"
+                : errno == 2 ? "（网盘里已有同名文件，正在自动换目录重试；若仍失败请到百度网盘删掉「YunX临时转存」文件夹再试）" : ""
             throw BaiduAPIError.message("\(msg) (errno=\(errno))\(hint)")
         }
     }
@@ -379,11 +380,17 @@ final class BaiduAPI {
         return Self.intValue(json["errno"]) == 0
     }
 
+    /// 每次取链用唯一临时目录，避免上次残留同名文件触发 errno=2
     private func ensureTempDir() async -> String {
-        let dirPath = "/\(Self.tempDirName)"
-        let exists = (try? await listCloudPaths(dirPath: "/"))?.contains(dirPath) ?? false
-        if exists { return dirPath }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let rand = Int.random(in: 1000...9999)
+        let dirPath = "/\(Self.tempDirName)-\(stamp)-\(rand)"
         if await createDir(path: dirPath) { return dirPath }
+        // 建目录失败回退旧目录，并先清掉同名残留由调用方处理
+        let legacy = "/\(Self.tempDirName)"
+        let exists = (try? await listCloudPaths(dirPath: "/"))?.contains(legacy) ?? false
+        if exists { return legacy }
+        if await createDir(path: legacy) { return legacy }
         return "/"
     }
 
@@ -481,18 +488,27 @@ final class BaiduAPI {
     /// 转存临时目录 → 取直链 → 无论成败都删转存（直链自带签名，删后仍有效）
     func resolveDownloadURL(context: ShareContext, file: BaiduFile) async throws -> URL {
         guard isLoggedIn else { throw BaiduAPIError.notLoggedIn }
-        let dirPath = await ensureTempDir()
-        let (_, newPath) = try await transfer(context: context, fsId: file.fsId, toDir: dirPath)
+        var dirPath = await ensureTempDir()
+        let newPath: String
+        do {
+            (_, newPath) = try await transfer(context: context, fsId: file.fsId, toDir: dirPath)
+        } catch {
+            // errno=2 同名冲突：删掉目标目录里同名残留，换唯一目录重试一次
+            guard "\(error)".contains("errno=2") else { throw error }
+            await deleteFile(path: "\(dirPath)/\(file.name)")
+            dirPath = await ensureTempDir()
+            (_, newPath) = try await transfer(context: context, fsId: file.fsId, toDir: dirPath)
+        }
         do {
             let url = try await locateDownload(path: newPath)
             await deleteFile(path: newPath)
-            let tempDir = "/\(Self.tempDirName)"
-            if newPath.hasPrefix(tempDir + "/") {
-                await deleteFile(path: tempDir) // 非空时服务端拒绝，不会误删
+            if dirPath != "/" {
+                await deleteFile(path: dirPath) // 非空时服务端拒绝，不会误删
             }
             return url
         } catch {
             await deleteFile(path: newPath)
+            if dirPath != "/" { await deleteFile(path: dirPath) }
             throw error
         }
     }
