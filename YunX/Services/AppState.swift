@@ -109,7 +109,11 @@ final class AppState: ObservableObject {
                     urls: urls,
                     dest: URL(fileURLWithPath: item.localPath),
                     size: item.totalBytes,
-                    cookie: cookie
+                    cookie: cookie,
+                    refresher: {
+                        // 403/直链过期时重新转存取链（单飞由下载器保证）
+                        try await api.resolveDownloadURLs(context: item.context, file: item.file)
+                    }
                 ) { downloaded in
                     Task { @MainActor in
                         guard let self else { return }
