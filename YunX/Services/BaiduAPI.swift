@@ -20,7 +20,7 @@ enum BaiduAPIError: Error, LocalizedError {
     }
 }
 
-final class BaiduAPI {
+final class BaiduAPI: @unchecked Sendable {
     private(set) var cookie: String
     private let session: URLSession
     private var cachedBdstoken: String?
