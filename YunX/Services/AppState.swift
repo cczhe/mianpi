@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
 
     private(set) var api: BaiduAPI
     private var running: [UUID: Task<Void, Never>] = [:]
+    private var speedSamples: [UUID: (time: Date, bytes: Int64, speed: Double)] = [:]
 
     init() {
         let saved = KeychainStore.loadCookie() ?? ""
@@ -98,7 +99,9 @@ final class AppState: ObservableObject {
         running[taskId] = Task { [weak self] in
             do {
                 // 每次开始/续传都重新取直链（直链有签名有效期）
+                DiagLog.log("取链：\(item.fileName)")
                 let url = try await api.resolveDownloadURL(context: item.context, file: item.file)
+                DiagLog.log("取链成功 host=\(url.host ?? "?")")
                 await MainActor.run {
                     self?.update(taskId) { $0.state = .downloading }
                 }
@@ -109,7 +112,21 @@ final class AppState: ObservableObject {
                     cookie: cookie
                 ) { downloaded in
                     Task { @MainActor in
-                        self?.update(taskId) { $0.downloadedBytes = downloaded }
+                        guard let self else { return }
+                        let now = Date()
+                        let prev = self.speedSamples[taskId]
+                        var speed = prev?.speed ?? 0
+                        if let prev, now.timeIntervalSince(prev.time) > 0.3 {
+                            let inst = Double(max(0, downloaded - prev.bytes)) / now.timeIntervalSince(prev.time)
+                            speed = speed == 0 ? inst : speed * 0.6 + inst * 0.4
+                            self.speedSamples[taskId] = (now, downloaded, speed)
+                        } else if prev == nil {
+                            self.speedSamples[taskId] = (now, downloaded, 0)
+                        }
+                        self.update(taskId) {
+                            $0.downloadedBytes = downloaded
+                            $0.speedBytesPerSecond = speed
+                        }
                     }
                 }
                 await MainActor.run {
