@@ -434,8 +434,8 @@ final class BaiduAPI {
 
     // MARK: - locatedownload
 
-    /// 动态签名 locatedownload，返回明文 HTTPS CDN 直链（encrypt=0，rank 最小）
-    private func locateDownload(path: String) async throws -> URL {
+    /// 动态签名 locatedownload，返回全部明文 HTTPS CDN 直链（encrypt=0，按 rank 排序、按 host 去重）
+    private func locateDownload(path: String) async throws -> [URL] {
         guard let bduss else {
             throw BaiduAPIError.message("缺少 BDUSS，无法签名下载")
         }
@@ -477,16 +477,24 @@ final class BaiduAPI {
             guard let url = Self.stringValue(item["url"]) else { return false }
             return Self.intValue(item["encrypt"]) == 0 && url.lowercased().hasPrefix("https://")
         }.sorted { Self.intValue($0["rank"]) < Self.intValue($1["rank"]) }
-        guard let first = candidates.first,
-              let urlString = Self.stringValue(first["url"]),
-              let url = URL(string: urlString) else {
+        var seenHosts = Set<String>()
+        var urls: [URL] = []
+        for item in candidates {
+            guard let urlString = Self.stringValue(item["url"]),
+                  let url = URL(string: urlString),
+                  let host = url.host, !seenHosts.contains(host) else { continue }
+            seenHosts.insert(host)
+            urls.append(url)
+        }
+        guard !urls.isEmpty else {
             throw BaiduAPIError.message("未拿到明文 CDN 直链")
         }
-        return url
+        return urls
     }
 
-    /// 转存临时目录 → 取直链 → 无论成败都删转存（直链自带签名，删后仍有效）
-    func resolveDownloadURL(context: ShareContext, file: BaiduFile) async throws -> URL {
+    /// 转存临时目录 → 多次取链凑多 host 直链池 → 无论成败都删转存（直链自带签名，删后仍有效）
+    /// 单 host 总速封顶约 300-500KB/s，多 host 轮换分片绕单链限速。
+    func resolveDownloadURLs(context: ShareContext, file: BaiduFile) async throws -> [URL] {
         guard isLoggedIn else { throw BaiduAPIError.notLoggedIn }
         var dirPath = await ensureTempDir()
         let newPath: String
@@ -500,12 +508,25 @@ final class BaiduAPI {
             (_, newPath) = try await transfer(context: context, fsId: file.fsId, toDir: dirPath)
         }
         do {
-            let url = try await locateDownload(path: newPath)
+            var pool: [URL] = []
+            var seenHosts = Set<String>()
+            // 转存一次、多次 locate 凑不同 host；凑够 4 个或试满 4 次停
+            for round in 0..<4 {
+                let urls = try await locateDownload(path: newPath)
+                for url in urls {
+                    if let host = url.host, !seenHosts.contains(host) {
+                        seenHosts.insert(host)
+                        pool.append(url)
+                    }
+                }
+                DiagLog.log("取链第\(round + 1)轮：直链池 host=\(pool.compactMap { $0.host }.joined(separator: ","))")
+                if pool.count >= 4 { break }
+            }
             await deleteFile(path: newPath)
             if dirPath != "/" {
                 await deleteFile(path: dirPath) // 非空时服务端拒绝，不会误删
             }
-            return url
+            return pool
         } catch {
             await deleteFile(path: newPath)
             if dirPath != "/" { await deleteFile(path: dirPath) }
