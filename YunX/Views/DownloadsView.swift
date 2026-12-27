@@ -4,6 +4,7 @@ import SwiftUI
 /// 注意 iOS 后台限制：多路分片只能前台跑，长文件需保持 App 前台。
 struct DownloadsView: View {
     @EnvironmentObject private var appState: AppState
+    @State private var showDiagnostics = false
 
     var body: some View {
         NavigationStack {
@@ -39,13 +40,21 @@ struct DownloadsView: View {
                 }
             }
             .navigationTitle("下载")
+            .toolbar {
+                Button("诊断") { showDiagnostics = true }
+            }
+            .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
         }
     }
 
     private func statusText(_ task: DownloadTaskItem) -> String {
         let done = ByteCountFormatter.string(fromByteCount: task.downloadedBytes, countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: task.totalBytes, countStyle: .file)
-        return "\(task.state.rawValue) · \(done) / \(total)"
+        var text = "\(task.state.rawValue) · \(done) / \(total) · \(Int(task.progress * 100))%"
+        if task.state == .downloading, task.speedBytesPerSecond > 0 {
+            text += " · " + ByteCountFormatter.string(fromByteCount: Int64(task.speedBytesPerSecond), countStyle: .file) + "/s"
+        }
+        return text
     }
 
     @ViewBuilder
