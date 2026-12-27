@@ -1,16 +1,18 @@
 import Foundation
 
-/// Range 分片下载：1MB 分片、4 路并发、流式计数、断点续传。
+/// Range 分片下载：4MB 分片、最高 16 路并发（自适应升降）、流式计数、断点续传。
+/// 全部请求共用一个 URLSession：连接复用（keep-alive），服务器支持时自动 HTTP/2 多路复用；
+/// httpMaximumConnectionsPerHost=16，避免默认连接数上限把并发卡住。
 /// 下载前 1 字节 Range 探测选请求头档位；15 秒无字节看门狗换档重试；
 /// 服务器忽略 Range（200）时回退单流流式。进度含在途字节。
 /// 注意 iOS 后台限制：多路分片只能前台跑，长文件需保持 App 前台。
 enum ChunkDownloader {
-    static let chunkSize: Int64 = 1 * 1024 * 1024
-    static let concurrency = 4
+    static let chunkSize: Int64 = 4 * 1024 * 1024
+    static let maxConcurrency = 16
+    static let startConcurrency = 8
     private static let uaP2sp = "netdisk;P2SP;3.0.20.242;netdisk;8.9.7.101;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia"
     private static let uaWeb = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
-    /// 请求头档位：依次尝试，通了用哪档
     struct HeaderTier {
         var name: String
         var ua: String
@@ -30,7 +32,6 @@ enum ChunkDownloader {
     enum DownloadError: Error, LocalizedError {
         case rangeIgnored
         case message(String)
-
         var errorDescription: String? {
             switch self {
             case .rangeIgnored: return "服务器忽略 Range"
@@ -45,6 +46,93 @@ enum ChunkDownloader {
         var done: [Int]
     }
 
+    // MARK: - 共享会话（连接复用 / HTTP2）
+
+    final class SessionHub: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var streams: [Int: AsyncThrowingStream<Data, Error>.Continuation] = [:]
+        private var responses: [Int: CheckedContinuation<HTTPURLResponse, Error>] = [:]
+        private(set) var session: URLSession!
+
+        override init() {
+            super.init()
+            let config = URLSessionConfiguration.default
+            config.httpMaximumConnectionsPerHost = 16
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 3600
+            config.waitsForConnectivity = false
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        }
+
+        func stream(request: URLRequest) async throws -> (AsyncThrowingStream<Data, Error>, HTTPURLResponse) {
+            let task = session.dataTask(with: request)
+            let id = task.taskIdentifier
+            let stream = AsyncThrowingStream<Data, Error> { cont in
+                lock.lock(); streams[id] = cont; lock.unlock()
+                cont.onTermination = { [weak self] _ in
+                    task.cancel()
+                    guard let self else { return }
+                    self.lock.lock(); self.streams[id] = nil; self.lock.unlock()
+                }
+            }
+            let response: HTTPURLResponse = try await withCheckedThrowingContinuation { cont in
+                lock.lock(); responses[id] = cont; lock.unlock()
+                task.resume()
+            }
+            return (stream, response)
+        }
+
+        func invalidate() { session.invalidateAndCancel() }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            let id = dataTask.taskIdentifier
+            lock.lock(); let cont = responses.removeValue(forKey: id); lock.unlock()
+            if let http = response as? HTTPURLResponse {
+                cont?.resume(returning: http)
+            } else {
+                cont?.resume(throwing: DownloadError.message("非 HTTP 响应"))
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock(); let cont = streams[dataTask.taskIdentifier]; lock.unlock()
+            cont?.yield(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let id = task.taskIdentifier
+            lock.lock()
+            let cont = streams.removeValue(forKey: id)
+            let resp = responses.removeValue(forKey: id)
+            lock.unlock()
+            if let error {
+                resp?.resume(throwing: error)
+                cont?.finish(throwing: error)
+            } else {
+                cont?.finish()
+            }
+        }
+    }
+
+    // MARK: - 自适应并发闸门
+
+    actor ConcurrencyGate {
+        private(set) var limit: Int
+        private var active = 0
+        init(limit: Int) { self.limit = limit }
+        var activeCount: Int { active }
+        func tryAcquire() -> Bool {
+            if active < limit { active += 1; return true }
+            return false
+        }
+        func release() { active = max(0, active - 1) }
+        func setLimit(_ newLimit: Int) { limit = newLimit }
+    }
+
     private static func makeRequest(url: URL, tier: HeaderTier, cookie: String,
                                     range: String?) -> URLRequest {
         var request = URLRequest(url: url)
@@ -56,20 +144,18 @@ enum ChunkDownloader {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
-        request.timeoutInterval = 15 // 15 秒无数据即超时（看门狗）
+        request.timeoutInterval = 15
         return request
     }
 
-    /// 1 字节探测：返回可用档位下标；200 表示忽略 Range
-    private static func probe(url: URL, cookie: String) async throws -> Int {
+    private static func probe(hub: SessionHub, url: URL, cookie: String) async throws -> Int {
         let host = url.host ?? "?"
-        DiagLog.log("探测直链 host=\(host)")
+        DiagLog.log("探测直链 host=\(host) 分片=\(chunkSize / 1024 / 1024)MB 并发上限=\(maxConcurrency)")
         var lastStatus = 0
         for (idx, tier) in tiers(cookie: cookie).enumerated() {
             do {
                 let request = makeRequest(url: url, tier: tier, cookie: cookie, range: "bytes=0-0")
-                let (stream, http, session) = try await stream(request: request)
-                defer { session.invalidateAndCancel() }
+                let (stream, http) = try await hub.stream(request: request)
                 let status = http.statusCode
                 lastStatus = status
                 let contentRange = http.value(forHTTPHeaderField: "Content-Range") ?? "-"
@@ -102,18 +188,20 @@ enum ChunkDownloader {
         }
         let part = dest.appendingPathExtension("part")
         let stateFile = dest.appendingPathExtension("part.json")
+        let hub = SessionHub()
+        defer { hub.invalidate() }
 
         let tierIndex: Int
         do {
-            tierIndex = try await probe(url: url, cookie: cookie)
+            tierIndex = try await probe(hub: hub, url: url, cookie: cookie)
         } catch DownloadError.rangeIgnored {
             DiagLog.log("服务器忽略 Range，回退单流")
-            try await downloadSingle(url: url, dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, url: url, dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: size, progress: progress)
             return
         }
         guard size > 0 else {
-            try await downloadSingle(url: url, dest: dest, part: part, stateFile: stateFile,
+            try await downloadSingle(hub: hub, url: url, dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: 0, progress: progress)
             return
         }
@@ -140,31 +228,94 @@ enum ChunkDownloader {
         progress(await store.totalBytes)
 
         let todo = (0..<chunkCount).filter { !done.contains($0) }
+        let gate = ConcurrencyGate(limit: min(startConcurrency, max(1, todo.count)))
+        DiagLog.log("开始分片下载：共 \(todo.count) 片待下，初始并发 \(await gate.limit)")
+
+        // 速度监控：每 3 秒算总速与单连接速度，自适应升降并发
+        let monitor = Task {
+            var lastBytes = await store.totalBytes
+            var lastTime = Date()
+            var lastTotalSpeed: Double = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if Task.isCancelled { break }
+                let now = Date()
+                let bytes = await store.totalBytes
+                let dt = now.timeIntervalSince(lastTime)
+                guard dt > 0 else { continue }
+                let speed = Double(max(0, bytes - lastBytes)) / dt
+                let active = await gate.activeCount
+                let limit = await gate.limit
+                let perConn = active > 0 ? speed / Double(active) : 0
+                DiagLog.log(String(format: "速度 %.0f KB/s 并发 %d/%d 单连接 %.0f KB/s",
+                                   speed / 1024, active, limit, perConn / 1024))
+                // 单连接仍有余量（>60KB/s）且加并发后总速没掉，继续加
+                if limit < maxConcurrency, perConn > 60 * 1024, speed >= lastTotalSpeed * 0.85 {
+                    let newLimit = min(maxConcurrency, limit + 4)
+                    await gate.setLimit(newLimit)
+                    DiagLog.log("并发提升 \(limit) → \(newLimit)")
+                } else if limit > 4, perConn > 0, perConn < 20 * 1024, lastTotalSpeed > 0, speed < lastTotalSpeed * 0.7 {
+                    let newLimit = max(4, limit - 4)
+                    await gate.setLimit(newLimit)
+                    DiagLog.log("并发下调 \(limit) → \(newLimit)（疑似限流）")
+                }
+                lastBytes = bytes
+                lastTime = now
+                lastTotalSpeed = speed
+            }
+        }
+        defer { monitor.cancel() }
+
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 var iterator = todo.makeIterator()
                 var running = 0
-                while running < concurrency, let idx = iterator.next() {
+                while running < maxConcurrency, let idx = iterator.next() {
                     group.addTask {
-                        try await fetchChunk(idx, url: url, size: size, cookie: cookie,
-                                             startTier: tierIndex, store: store, progress: progress)
+                        // 等闸门放行（自适应并发）
+                        while true {
+                            try Task.checkCancellation()
+                            if await gate.tryAcquire() { break }
+                            try await Task.sleep(nanoseconds: 200_000_000)
+                        }
+                        do {
+                            try await fetchChunk(idx, hub: hub, url: url, size: size, cookie: cookie,
+                                                 startTier: tierIndex, store: store, progress: progress)
+                        } catch {
+                            await gate.release()
+                            throw error
+                        }
+                        await gate.release()
                     }
                     running += 1
                 }
                 while try await group.next() != nil {
                     if let idx = iterator.next() {
                         group.addTask {
-                            try await fetchChunk(idx, url: url, size: size, cookie: cookie,
-                                                 startTier: tierIndex, store: store, progress: progress)
+                            while true {
+                                try Task.checkCancellation()
+                                if await gate.tryAcquire() { break }
+                                try await Task.sleep(nanoseconds: 200_000_000)
+                            }
+                            do {
+                                try await fetchChunk(idx, hub: hub, url: url, size: size, cookie: cookie,
+                                                     startTier: tierIndex, store: store, progress: progress)
+                            } catch {
+                                await gate.release()
+                                throw error
+                            }
+                            await gate.release()
                         }
                     }
                 }
             }
         } catch DownloadError.rangeIgnored {
-            try await downloadSingle(url: url, dest: dest, part: part, stateFile: stateFile,
+            monitor.cancel()
+            try await downloadSingle(hub: hub, url: url, dest: dest, part: part, stateFile: stateFile,
                                      cookie: cookie, size: size, progress: progress)
             return
         }
+        monitor.cancel()
 
         let finalSize = (try? fm.attributesOfItem(atPath: part.path))?[.size] as? NSNumber
         guard finalSize?.int64Value == size else {
@@ -177,7 +328,7 @@ enum ChunkDownloader {
         progress(size)
     }
 
-    private static func fetchChunk(_ idx: Int, url: URL, size: Int64, cookie: String,
+    private static func fetchChunk(_ idx: Int, hub: SessionHub, url: URL, size: Int64, cookie: String,
                                    startTier: Int, store: ChunkStore,
                                    progress: @escaping @Sendable (Int64) -> Void) async throws {
         let start = Int64(idx) * chunkSize
@@ -185,7 +336,6 @@ enum ChunkDownloader {
         let expected = end - start + 1
         let allTiers = tiers(cookie: cookie)
         var lastError: Error?
-        // 尝试顺序：探测通的档位优先，失败换档
         let order = [startTier] + (0..<allTiers.count).filter { $0 != startTier }
         for attempt in 0..<6 {
             try Task.checkCancellation()
@@ -193,8 +343,7 @@ enum ChunkDownloader {
             do {
                 let request = makeRequest(url: url, tier: tier, cookie: cookie,
                                           range: "bytes=\(start)-\(end)")
-                let (stream, http, session) = try await stream(request: request)
-                defer { session.finishTasksAndInvalidate() }
+                let (stream, http) = try await hub.stream(request: request)
                 let status = http.statusCode
                 if status == 200 { throw DownloadError.rangeIgnored }
                 guard status == 206 else {
@@ -233,7 +382,7 @@ enum ChunkDownloader {
         throw DownloadError.message("分片 \(idx) 下载失败：\(lastError?.localizedDescription ?? "未知错误")")
     }
 
-    private static func downloadSingle(url: URL, dest: URL, part: URL, stateFile: URL,
+    private static func downloadSingle(hub: SessionHub, url: URL, dest: URL, part: URL, stateFile: URL,
                                        cookie: String, size: Int64,
                                        progress: @escaping @Sendable (Int64) -> Void) async throws {
         let fm = FileManager.default
@@ -241,8 +390,7 @@ enum ChunkDownloader {
         for (idx, tier) in tiers(cookie: cookie).enumerated() {
             do {
                 let request = makeRequest(url: url, tier: tier, cookie: cookie, range: nil)
-                let (stream, http, session) = try await stream(request: request)
-                defer { session.finishTasksAndInvalidate() }
+                let (stream, http) = try await hub.stream(request: request)
                 let status = http.statusCode
                 DiagLog.log("单流档位\(idx)[\(tier.name)] HTTP \(status)")
                 guard status == 200 || status == 206 else {
@@ -285,52 +433,6 @@ enum ChunkDownloader {
         throw DownloadError.message("单流下载失败：\(lastError?.localizedDescription ?? "未知错误")")
     }
 
-
-    /// URLSession 流式 Data 块（避免逐字节迭代）
-    final class StreamDelegate: NSObject, URLSessionDataDelegate {
-        var continuation: AsyncThrowingStream<Data, Error>.Continuation?
-        var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
-        var statusCode = 0
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                        didReceive response: URLResponse,
-                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-            let http = response as? HTTPURLResponse
-            statusCode = http?.statusCode ?? 0
-            if let http { responseContinuation?.resume(returning: http) }
-            responseContinuation = nil
-            completionHandler(.allow)
-        }
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            continuation?.yield(data)
-        }
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            if let error {
-                if responseContinuation != nil {
-                    responseContinuation?.resume(throwing: error); responseContinuation = nil
-                }
-                continuation?.finish(throwing: error)
-            } else {
-                continuation?.finish()
-            }
-        }
-    }
-
-    static func stream(request: URLRequest) async throws -> (AsyncThrowingStream<Data, Error>, HTTPURLResponse, URLSession) {
-        let delegate = StreamDelegate()
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        let stream = AsyncThrowingStream<Data, Error> { cont in
-            delegate.continuation = cont
-            cont.onTermination = { _ in session.invalidateAndCancel() }
-        }
-        let task = session.dataTask(with: request)
-        let response: HTTPURLResponse = try await withCheckedThrowingContinuation { cont in
-            delegate.responseContinuation = cont
-            task.resume()
-        }
-        return (stream, response, session)
-    }
-
-    /// 分片落盘串行化：随机写 + 状态文件 + 在途字节
     actor ChunkStore {
         private let part: URL
         private let stateFile: URL
@@ -338,6 +440,7 @@ enum ChunkDownloader {
         private let chunkSize: Int64
         private var done: Set<Int>
         private var inFlight: [Int: Int64] = [:]
+        private var handle: FileHandle?
 
         init(part: URL, stateFile: URL, size: Int64, chunkSize: Int64, done: Set<Int>) {
             self.part = part
@@ -365,8 +468,8 @@ enum ChunkDownloader {
         }
 
         func write(_ data: Data, at offset: Int64, chunk idx: Int) throws -> Int64 {
-            let handle = try FileHandle(forWritingTo: part)
-            defer { try? handle.close() }
+            if handle == nil { handle = try FileHandle(forWritingTo: part) }
+            guard let handle else { throw DownloadError.message("打开分片文件失败") }
             try handle.seek(toOffset: UInt64(offset))
             try handle.write(contentsOf: data)
             done.insert(idx)
