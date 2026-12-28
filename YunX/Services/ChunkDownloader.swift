@@ -4,16 +4,26 @@ import Foundation
 /// max_parallel=1、max_download_load=1。文档警告：普通用户调大并发只会
 /// 短暂提速，随即触发限速，账号几小时至几天近 0 速。
 /// 因此本版只用一条连接、一条直链顺序 Range 下载，断点续传保留已下字节；
-/// 失败最多重试 3 次（DefaultDownloadMaxRetry=3），等待按 RetryWait
-/// 2*retry 秒、上限 6 秒，403 额外长退避且重新取链最多 2 次，
-/// 不再多 host 轮换、不再疯狂刷新。目标是稳定下完，不追并发速度。
-/// 请求头照 PCS-Go pan 客户端：User-Agent=NetdiskUA、Cookie 全量、
-/// Range=bytes=已下偏移-文件尾。iOS 后台限制：长文件需保持 App 前台。
+/// 0.2.7 逐行对照 PCS-Go 下载请求后的修正（0.2.6 真机仍 403）：
+/// 1) PCS-Go 先发 Range bytes=0-32767 检查请求（BaiduPCSURLCheckFunc，
+///    InitRangeSize=32KB），响应体作首个 worker 数据；0.2.6 直接全量
+///    Range。本版 offset=0 时先 32KB 检查、落盘，再续 bytes=32768-尾。
+/// 2) Cookie：PCS-Go CloneJarWithDomain 只把 pcs.baidu.com 域 cookie
+///    克隆到直链 host；0.2.6 发全量 cookie 串。本版只带 BDUSS/STOKEN。
+/// 3) 请求头：Go 只发 UA/Range/Cookie/Accept-Encoding；URLSession 默认
+///    多发 Accept/Accept-Language，本版显式去掉。
+/// 4) 重定向：Go cookie jar 按域发送、跨 host 不带；手动 Cookie 头
+///    URLSession 会原样带过去，本版跨 host 剥 Cookie/Referer、上限 10。
+/// 5) 403 记录响应 body 前 500 字符（脱敏）定位；重试上限降到 2 次，
+///    失败提示疑似账号限速。UA 与 PCS-Go NetdiskUA 逐字一致（已核）。
+/// iOS 后台限制：长文件需保持 App 前台。
 enum ChunkDownloader {
     /// BaiduPCS-Go baidupcs.NetdiskUA（baidupcs/baidupcs.go）
     static let netdiskUA = "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;"
-    static let maxRetry = 3
+    static let maxRetry = 2
     static let maxRefresh = 2
+    /// BaiduPCS-Go baidupcs.InitRangeSize = 32KB，首检 Range bytes=0-32767
+    static let initRangeSize: Int64 = 32 * 1024
 
     enum DownloadError: Error, LocalizedError {
         case http(Int)
@@ -72,6 +82,21 @@ enum ChunkDownloader {
 
         func invalidate() { session.invalidateAndCancel() }
 
+        // 照 PCS-Go panHTTPClient CheckRedirect：上限 10 次；
+        // cookie jar 按域发送，跨 host 不带 Cookie；Referer 一律去掉。
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            var req = request
+            req.setValue(nil, forHTTPHeaderField: "Referer")
+            if req.url?.host != task.originalRequest?.url?.host {
+                req.setValue(nil, forHTTPHeaderField: "Cookie")
+            }
+            DiagLog.log("重定向 HTTP \(response.statusCode) -> host=\(req.url?.host ?? "?")")
+            completionHandler(req)
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive response: URLResponse,
                         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -105,19 +130,42 @@ enum ChunkDownloader {
         }
     }
 
-    private static func makeRequest(url: URL, cookie: String, offset: Int64, size: Int64) -> URLRequest {
+    /// 照 CloneJarWithDomain：只带 pcs 域登录 cookie（BDUSS/STOKEN），
+    /// 不发全量 cookie 串（BDCLND 等分享页 cookie 不进下载请求）。
+    private static func downloadCookie(_ cookie: String) -> String {
+        ["BDUSS", "STOKEN"].compactMap { name in
+            CookieTools.value(cookie, name: name).map { "\(name)=\($0)" }
+        }.joined(separator: "; ")
+    }
+
+    private static func makeRequest(url: URL, cookie: String, offset: Int64, end: Int64) -> URLRequest {
         var request = URLRequest(url: url)
         request.setValue(netdiskUA, forHTTPHeaderField: "User-Agent")
-        if !cookie.isEmpty {
-            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        // Go requester 只发 UA/Range/Cookie，去掉 URLSession 默认多发的头
+        request.setValue(nil, forHTTPHeaderField: "Accept")
+        request.setValue(nil, forHTTPHeaderField: "Accept-Language")
+        let dc = downloadCookie(cookie)
+        if !dc.isEmpty {
+            request.setValue(dc, forHTTPHeaderField: "Cookie")
         }
-        if size > 0 {
-            request.setValue("bytes=\(offset)-\(size - 1)", forHTTPHeaderField: "Range")
+        if end >= offset {
+            request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
         } else if offset > 0 {
             request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
         }
-        request.timeoutInterval = 60
+        request.timeoutInterval = 360 // PCS-Go pan 客户端 6 分钟
         return request
+    }
+
+    /// 403 body 脱敏：去掉链接与签名参数，只留前 500 字符定位
+    private static func sanitizedBody(_ data: Data) -> String {
+        var text = String(decoding: data.prefix(2000), as: UTF8.self)
+        text = text.replacingOccurrences(of: #"https?://[^\s\"']+"#, with: "<url>",
+                                         options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?i)(sign|rand|devuid|cuid|bduss|stoken|token)=[^&\s\"']+"#,
+                                         with: "$1=<redacted>", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return String(text.prefix(500))
     }
 
     /// PCS-Go RetryWait：retry<3 时 2*retry 秒，否则 6 秒
@@ -159,7 +207,7 @@ enum ChunkDownloader {
             offset = 0
         }
         progress(offset)
-        DiagLog.log("单连接下载 host=\(url.host ?? "?") UA=netdisk-P2SP 并发=1 起始偏移=\(offset)")
+        DiagLog.log("单连接下载 host=\(url.host ?? "?") UA=netdisk-P2SP 并发=1 起始偏移=\(offset) Cookie字段=\(downloadCookie(cookie).split(separator: ";").map { $0.split(separator: "=").first.map(String.init) ?? "" }.joined(separator: ","))")
 
         let hub = SessionHub()
         defer { hub.invalidate() }
@@ -205,7 +253,8 @@ enum ChunkDownloader {
 
         let finalSize = ((try? fm.attributesOfItem(atPath: part.path))?[.size] as? NSNumber)?.int64Value ?? 0
         guard size == 0 || finalSize == size else {
-            throw DownloadError.message("下载失败（已下 \(finalSize)/\(size)）：\(lastError?.localizedDescription ?? "未知错误")。可稍后点继续断点续传，不要连环重试以免触发限速")
+            DiagLog.log("下载失败：疑似账号限速，停几小时再试，不要连环重试")
+            throw DownloadError.message("下载失败（已下 \(finalSize)/\(size)）：\(lastError?.localizedDescription ?? "未知错误")。疑似账号限速，停几小时再试，不要连环重试；稍后点继续可断点续传")
         }
         if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
         try fm.moveItem(at: part, to: dest)
@@ -214,37 +263,66 @@ enum ChunkDownloader {
         progress(finalSize)
     }
 
-    /// 一条连接顺序下到尾，返回最终偏移
+    /// 一条连接顺序下到尾，返回最终偏移。
+    /// offset=0 时先照 BaiduPCSURLCheckFunc 发 Range bytes=0-32767 检查，
+    /// 落盘后第二条请求续 bytes=32768-文件尾；续传直接 bytes=偏移-尾
+    /// （照 worker.go header Range=bytes=begin-(end-1)）。
     private static func fetchOnce(hub: SessionHub, url: URL, cookie: String, size: Int64,
                                   part: URL, stateFile: URL, offset startOffset: Int64,
                                   progress: @escaping @Sendable (Int64) -> Void) async throws -> Int64 {
         var offset = startOffset
-        let request = makeRequest(url: url, cookie: cookie, offset: offset, size: size)
+        var firstCheck = offset == 0 && size > initRangeSize
+        while true {
+            let end: Int64 = firstCheck ? initRangeSize - 1 : (size > 0 ? size - 1 : -1)
+            if firstCheck {
+                DiagLog.log("首检请求 Range=bytes=0-\(initRangeSize - 1)（照 PCS-Go InitRangeSize）")
+            }
+            offset = try await fetchSegment(hub: hub, url: url, cookie: cookie, size: size,
+                                            part: part, stateFile: stateFile,
+                                            offset: offset, end: end, progress: progress)
+            if firstCheck {
+                firstCheck = false
+                DiagLog.log("首检通过，已下 \(offset)，续单连接 Range=bytes=\(offset)-\(size - 1)")
+                if offset >= size { return offset }
+                continue
+            }
+            if size > 0, offset < size {
+                throw DownloadError.message("连接提前结束 \(offset)/\(size)")
+            }
+            return offset
+        }
+    }
+
+    private static func fetchSegment(hub: SessionHub, url: URL, cookie: String, size: Int64,
+                                     part: URL, stateFile: URL, offset startOffset: Int64, end: Int64,
+                                     progress: @escaping @Sendable (Int64) -> Void) async throws -> Int64 {
+        var offset = startOffset
+        let request = makeRequest(url: url, cookie: cookie, offset: offset, end: end)
         let (stream, http) = try await hub.stream(request: request)
         let status = http.statusCode
         DiagLog.log("下载响应 HTTP \(status) \(headerSummary(http))")
-        if status == 403 {
-            for try await _ in stream { break }
-            throw DownloadError.http(403)
+        if status != 200 && status != 206 {
+            var body = Data()
+            for try await chunk in stream {
+                body.append(chunk)
+                if body.count >= 2000 { break }
+            }
+            DiagLog.log("HTTP \(status) body: \(sanitizedBody(body))")
+            throw DownloadError.http(status)
         }
         if offset > 0, status == 200 {
             // 服务器忽略 Range 从头给：截断重写，避免拼坏文件
             DiagLog.log("服务器忽略 Range，从头重写")
             offset = 0
-        } else {
-            guard status == 200 || status == 206 else {
-                for try await _ in stream { break }
-                throw DownloadError.http(status)
-            }
-            if offset > 0, status != 206 {
-                throw DownloadError.message("续传响应非 206（HTTP \(status)）")
-            }
-            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
-               let rangePart = cr.split(separator: " ").last,
-               let startPart = rangePart.split(separator: "-").first,
-               let crStart = Int64(startPart), crStart != offset {
-                throw DownloadError.message("Content-Range 起始 \(crStart) ≠ 请求 \(offset)")
-            }
+        } else if offset > 0, status != 206 {
+            throw DownloadError.message("续传响应非 206（HTTP \(status)）")
+        }
+        if status == 206,
+           let cr = http.value(forHTTPHeaderField: "Content-Range"),
+           let rangePart = cr.split(separator: " ").last,
+           let startPart = rangePart.split(separator: "-").first,
+           let crStart = Int64(startPart), crStart != offset {
+            throw DownloadError.message("Content-Range 起始 \(crStart) ≠ 请求 \(offset)")
         }
 
         let handle = try FileHandle(forWritingTo: part)
@@ -303,9 +381,6 @@ enum ChunkDownloader {
         if !buffer.isEmpty { try handle.write(contentsOf: buffer) }
         saveState()
         progress(offset)
-        if size > 0, offset < size {
-            throw DownloadError.message("连接提前结束 \(offset)/\(size)")
-        }
         return offset
     }
 }
