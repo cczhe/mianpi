@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
 
-/// 百度网盘接口层。协议逻辑移植自开源云析 YunX 安卓版百度模块
-/// （https://github.com/CYQawa/YunX，AGPL-3.0），与面皮电脑版
-/// baidu_dl.py 同源。链路：share/verify 拿 sekey → xpan/share 列文件 →
-/// 转存临时目录 → locatedownload 动态签名拿 CDN 直链 → 立即删转存。
+/// 百度网盘接口层。分享解析/转存移植自开源云析 YunX 安卓版百度模块
+/// （https://github.com/CYQawa/YunX，AGPL-3.0）；取链与下载改照
+/// qjfoidnh/BaiduPCS-Go（Apache-2.0）普通用户逻辑：PCS locatedownload
+/// （clienttype=17）+ netdisk UA + 单连接。链路：share/verify 拿 sekey →
+/// xpan/share 列文件 → 转存临时目录 → PCS locatedownload 拿直链 → 删转存。
 /// 只做明文 HTTPS CDN（encrypt=0），不做 P2P/Seed。
 /// 使用非官方接口可能触发百度账号风控，风险自担。
 
@@ -432,68 +433,65 @@ final class BaiduAPI: @unchecked Sendable {
         return Self.intValue(json["errno"]) == 0
     }
 
-    // MARK: - locatedownload
+    // MARK: - locatedownload（照 BaiduPCS-Go）
 
-    /// 动态签名 locatedownload，返回全部明文 HTTPS CDN 直链（encrypt=0，按 rank 排序、按 host 去重）
+    /// BaiduPCS-Go netdisksign.DevUID：大写 MD5(BDUSS) + "|0"
+    static func pcsDevUID(bduss: String) -> String {
+        md5Hex(bduss).uppercased() + "|0"
+    }
+
+    /// BaiduPCS-Go netdisksign.LocateDownloadSign.Sign：
+    /// rand = SHA1( SHA1hex(BDUSS) + uid + 固定串 + time + devuid )
+    static func pcsRand(bduss: String, uid: String, timeS: Int, devuid: String) -> String {
+        sha1Hex(sha1Hex(bduss) + uid + "ebrcUYiuxaZv2XGu7KIYKxUrqfnOfpDF" + String(timeS) + devuid)
+    }
+
+    /// PCS locatedownload，照 BaiduPCS-Go PrepareLocateDownload
+    /// （baidupcs/prepare.go）：POST pcs.baidu.com/rest/2.0/pcs/file，
+    /// clienttype=17、channel=0、apn_id=1_0，UA=NetdiskUA，Cookie 全量。
+    /// 只取第一条明文直链（encrypt=0），跳过 nb.cache 无证书 host，
+    /// 照 download_task_unit.go 的 DlinkPrefer=0 逻辑。不凑多 host 池。
     private func locateDownload(path: String) async throws -> [URL] {
         guard let bduss else {
             throw BaiduAPIError.message("缺少 BDUSS，无法签名下载")
         }
+        guard let uid = await fetchUid() else {
+            throw BaiduAPIError.message("获取 uid 失败（登录态可能失效），无法签名下载")
+        }
         let timeS = Int(Date().timeIntervalSince1970)
-        let devuid: String
-        let deviceId: String
-        let rand: String
-        if let signing = await signingMaterial() {
-            let identity = deviceIdentity()
-            devuid = identity.devuid
-            deviceId = identity.deviceId
-            rand = Self.makeRand(bduss: bduss, uid: signing.uid, sk: signing.sk, timeS: timeS, devuid: devuid)
-        } else {
-            devuid = Self.legacyDevuid
-            deviceId = Self.legacyDeviceId
-            rand = Self.legacyRand
-        }
-        let params: [String: String] = [
-            "ant": "1", "app_id": Self.appId,
-            "channel": "00000000000000000000000040000001",
-            "check_blue": "1", "clienttype": "9", "deviceid": deviceId,
-            "devuid": devuid, "dpkg": "1", "dsize": "4194304", "dtype": "1",
-            "eck": "1", "ehps": "1", "err_ver": "1.0", "es": "1", "esl": "1",
-            "method": "locatedownload", "open_pflag": "0",
-            "path": Self.javaURLEncode(path), "rand": rand, "sd": "0",
-            "time": String(timeS), "ver": "4.0", "version": Self.p2pSdkVersion,
-            "version_app": "8.9.7.101", "vip": "0"
-        ]
-        var query = params.keys.sorted().map { "\($0)=\(params[$0]!)" }.joined(separator: "&")
-        query += "&psign=\(Self.makePsign(params: params))"
-        let h = headers(ua: Self.uaP2sp, extra: [
-            "Accept": "*/*", "Content-Type": "application/x-www-form-urlencoded"
-        ])
+        let devuid = Self.pcsDevUID(bduss: bduss)
+        let rand = Self.pcsRand(bduss: bduss, uid: uid, timeS: timeS, devuid: devuid)
+        let query = "ant=1&check_blue=1&es=1&esl=1&app_id=\(Self.appId)"
+            + "&method=locatedownload&path=\(Self.javaURLEncode(path))"
+            + "&ver=4.0&clienttype=17&channel=0&apn_id=1_0&freeisp=0&queryfree=0&use=0"
+            + "&time=\(timeS)&rand=\(rand)&devuid=\(Self.javaURLEncode(devuid))&cuid=\(Self.javaURLEncode(devuid))"
+        let h = headers(ua: ChunkDownloader.netdiskUA)
+        DiagLog.log("取链方式=PCS locatedownload clienttype=17 UA=netdisk-P2SP")
         let json = try await jsonRequest(method: "POST",
-                                         urlString: "https://d.pcs.baidu.com/rest/2.0/pcs/file?\(query)",
-                                         headers: h, body: Data("0".utf8))
-        try check(json, fallback: "获取高速直链失败")
-        let candidates = ((json["urls"] as? [[String: Any]]) ?? []).filter { item in
-            guard let url = Self.stringValue(item["url"]) else { return false }
-            return Self.intValue(item["encrypt"]) == 0 && url.lowercased().hasPrefix("https://")
-        }.sorted { Self.intValue($0["rank"]) < Self.intValue($1["rank"]) }
-        var seenHosts = Set<String>()
-        var urls: [URL] = []
-        for item in candidates {
-            guard let urlString = Self.stringValue(item["url"]),
-                  let url = URL(string: urlString),
-                  let host = url.host, !seenHosts.contains(host) else { continue }
-            seenHosts.insert(host)
-            urls.append(url)
+                                         urlString: "https://pcs.baidu.com/rest/2.0/pcs/file?\(query)",
+                                         headers: h)
+        try check(json, fallback: "获取下载直链失败")
+        let candidates = ((json["urls"] as? [[String: Any]]) ?? []).compactMap { item -> URL? in
+            guard Self.intValue(item["encrypt"]) == 0,
+                  let urlString = Self.stringValue(item["url"]) else { return nil }
+            var url = URL(string: urlString)
+            if url?.scheme == "http" {
+                var comps = URLComponents(url: url!, resolvingAgainstBaseURL: false)
+                comps?.scheme = "https"
+                url = comps?.url
+            }
+            return url
         }
-        guard !urls.isEmpty else {
+        guard let first = candidates.first(where: { !($0.host ?? "").hasPrefix("nb.cache") })
+                ?? candidates.first else {
             throw BaiduAPIError.message("未拿到明文 CDN 直链")
         }
-        return urls
+        DiagLog.log("取链成功 host=\(first.host ?? "?") 候选\(candidates.count)条，只用第一条单连接")
+        return [first]
     }
 
-    /// 转存临时目录 → 多次取链凑多 host 直链池 → 无论成败都删转存（直链自带签名，删后仍有效）
-    /// 单 host 总速封顶约 300-500KB/s，多 host 轮换分片绕单链限速。
+    /// 转存临时目录 → PCS 取链一次 → 无论成败都删转存（直链自带签名，删后仍有效）。
+    /// 照 BaiduPCS-Go 普通用户逻辑：一条直链、单连接，不多轮取链凑池。
     func resolveDownloadURLs(context: ShareContext, file: BaiduFile) async throws -> [URL] {
         guard isLoggedIn else { throw BaiduAPIError.notLoggedIn }
         var dirPath = await ensureTempDir()
@@ -508,25 +506,12 @@ final class BaiduAPI: @unchecked Sendable {
             (_, newPath) = try await transfer(context: context, fsId: file.fsId, toDir: dirPath)
         }
         do {
-            var pool: [URL] = []
-            var seenHosts = Set<String>()
-            // 转存一次、多次 locate 凑不同 host；凑够 4 个或试满 4 次停
-            for round in 0..<4 {
-                let urls = try await locateDownload(path: newPath)
-                for url in urls {
-                    if let host = url.host, !seenHosts.contains(host) {
-                        seenHosts.insert(host)
-                        pool.append(url)
-                    }
-                }
-                DiagLog.log("取链第\(round + 1)轮：直链池 host=\(pool.compactMap { $0.host }.joined(separator: ","))")
-                if pool.count >= 4 { break }
-            }
+            let urls = try await locateDownload(path: newPath)
             await deleteFile(path: newPath)
             if dirPath != "/" {
                 await deleteFile(path: dirPath) // 非空时服务端拒绝，不会误删
             }
-            return pool
+            return urls
         } catch {
             await deleteFile(path: newPath)
             if dirPath != "/" { await deleteFile(path: dirPath) }
